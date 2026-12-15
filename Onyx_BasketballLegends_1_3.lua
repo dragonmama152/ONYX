@@ -65,6 +65,9 @@ local Settings = {
 	IgnoreTeammates = true,
 	GuardTouchY     = 0,       -- phone only: vertical correction (px) for the simulated guard-button touch
 	Snow            = true,    -- snow effect while the menu is open
+	Sounds          = true,    -- UI sound effects (clicks, toggles, slider ticks, menu open/close)
+	SoundVolume     = 0.5,     -- 0..1, scales every UI sound
+	Embers          = true,    -- drifting violet embers behind the menu
 	SpoofClone      = true,    -- Spoof tab: full body clone (head, limbs, size) instead of clothes only
 	SpoofAvatar     = true,    -- Spoof tab: copy the target user's avatar (local only)
 	SpoofName       = true,    -- Spoof tab: show the target's name / your custom name (local only)
@@ -584,6 +587,85 @@ local function makeSnow(parent, count, sizeMin, sizeMax, clip)
 	return snow
 end
 
+--// UI sounds: Roblox's built-in client sounds, each reused at different pitches. These rbxasset paths are
+-- NOT verified on your client. If one is silent, swap its id for an rbxassetid://<id> you trust, or "" to mute it.
+-- Settings.Sounds and Settings.SoundVolume (Settings tab) control all of them.
+local SFX = {
+	click   = { id = "rbxasset://sounds/button.wav",              volume = 0.55, speed = 1.0 },
+	hover   = { id = "rbxasset://sounds/clickfast.wav",           volume = 0.15, speed = 1.7 },
+	on      = { id = "rbxasset://sounds/switch.wav",              volume = 0.6,  speed = 1.25 },
+	off     = { id = "rbxasset://sounds/switch.wav",              volume = 0.5,  speed = 0.8 },
+	tick    = { id = "rbxasset://sounds/clickfast.wav",           volume = 0.3,  speed = 1.0 },
+	tab     = { id = "rbxasset://sounds/snap.wav",                volume = 0.45, speed = 1.1 },
+	open    = { id = "rbxasset://sounds/swoosh.wav",              volume = 0.5,  speed = 1.15 },
+	close   = { id = "rbxasset://sounds/swoosh.wav",              volume = 0.45, speed = 0.8 },
+	notify  = { id = "rbxasset://sounds/electronicpingshort.wav", volume = 0.5,  speed = 1.0 },
+	success = { id = "rbxasset://sounds/electronicpingshort.wav", volume = 0.55, speed = 1.35 },
+	error   = { id = "rbxasset://sounds/bass.wav",                volume = 0.5,  speed = 1.0 },
+}
+local sfxFolder
+local sfxSounds = {}
+local sfxLast = {}
+
+local function playSfx(name, speedMul, volMul)
+	if unloaded or not Settings.Sounds then return end
+	local spec = SFX[name]
+	if not spec or spec.id == "" then return end
+	local now = os.clock()
+	if sfxLast[name] and now - sfxLast[name] < 0.03 then return end
+	sfxLast[name] = now
+	pcall(function()
+		if not sfxFolder or not sfxFolder.Parent then
+			sfxFolder = new("Folder", { Name = "OnyxSfx" }, game:GetService("SoundService"))
+			table.clear(sfxSounds)
+		end
+		local snd = sfxSounds[name]
+		if not snd or not snd.Parent then
+			snd = new("Sound", { Name = name, SoundId = spec.id }, sfxFolder)
+			sfxSounds[name] = snd
+		end
+		snd.PlaybackSpeed = spec.speed * (speedMul or 1)
+		snd.Volume = math.clamp(spec.volume * (volMul or 1) * Settings.SoundVolume, 0, 10)
+		snd:Play()
+	end)
+end
+
+-- Violet embers drifting upward and flickering. Step(dt, t, on) moves them; hidden and free when off.
+local function makeEmbers(parent, count)
+	local group = new("Frame", {
+		Name = "Embers", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ClipsDescendants = true,
+	}, parent)
+	local list = {}
+	for i = 1, count do
+		local size = math.random(2, 4)
+		local f = new("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(size, size), BorderSizePixel = 0,
+			BackgroundColor3 = (i % 2 == 0) and Theme.AccentSoft or Theme.Accent, BackgroundTransparency = 1,
+		}, group)
+		circle(f)
+		list[i] = {
+			frame = f, x = math.random(), y = math.random(), speed = 0.04 + math.random() * 0.08,
+			sway = 0.01 + math.random() * 0.02, phase = math.random() * 6.28, rate = 0.8 + math.random() * 1.5,
+		}
+	end
+	local embers = { group = group }
+	function embers:Step(dt, t, on)
+		if group.Visible ~= on then group.Visible = on end
+		if not on then return end
+		for _, e in ipairs(list) do
+			e.y = e.y - e.speed * dt
+			if e.y < -0.05 then
+				e.y = 1.05
+				e.x = math.random()
+			end
+			local vis = (0.45 + 0.35 * math.sin(t * 3 + e.phase)) * math.clamp(e.y * 3, 0, 1)
+			e.frame.BackgroundTransparency = 1 - vis
+			e.frame.Position = UDim2.fromScale(e.x + math.sin(t * e.rate + e.phase) * e.sway, e.y)
+		end
+	end
+	return embers
+end
+
 local overlay, linkGui
 
 -- Floating round button that opens/closes the menu (works with a finger, no keyboard needed).
@@ -929,6 +1011,40 @@ local function ripple(row, input)
 	task.delay(0.6, function() dot:Destroy() end)
 end
 
+-- Expanding ring where something was switched (center is in the row's own pixel space).
+local function pulseRing(row, center, color)
+	local ring = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(center.X, center.Y),
+		Size = UDim2.fromOffset(10, 10), BackgroundTransparency = 1, ZIndex = 5,
+	}, row)
+	circle(ring)
+	local st = outline(ring, color, 2, 0.1)
+	local info = TweenInfo.new(0.45, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	tween(ring, info, { Size = UDim2.fromOffset(54, 54) })
+	tween(st, info, { Transparency = 1 })
+	task.delay(0.5, function() ring:Destroy() end)
+end
+
+-- Small burst of sparks flying out of a point.
+local function sparkBurst(row, center, count)
+	for i = 1, count do
+		local a = (i / count) * math.pi * 2 + math.random() * 0.6
+		local dist = 16 + math.random() * 16
+		local dot = new("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(center.X, center.Y),
+			Size = UDim2.fromOffset(4, 4), BorderSizePixel = 0, ZIndex = 5,
+			BackgroundColor3 = (i % 2 == 0) and WHITE or Theme.AccentSoft,
+		}, row)
+		circle(dot)
+		local info = TweenInfo.new(0.45 + math.random() * 0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+		tween(dot, info, {
+			Position = UDim2.fromOffset(center.X + math.cos(a) * dist, center.Y + math.sin(a) * dist),
+			BackgroundTransparency = 1, Size = UDim2.fromOffset(1, 1),
+		})
+		task.delay(0.75, function() dot:Destroy() end)
+	end
+end
+
 -- Slider track with a generous touch area; returns the hit frame and the fill frame.
 local function makeBar(parent, position, widthOffset)
 	local hit = new("Frame", {
@@ -971,6 +1087,7 @@ local function bindSlider(bar, fill, scroller, min, max, step, initial, onChange
 		if v ~= value then
 			value = v
 			visual(v, false)
+			playSfx("tick", 0.75 + 0.9 * ((v - min) / math.max(max - min, 1e-9)))
 			onChange(v)
 		end
 	end
@@ -986,6 +1103,7 @@ local function bindSlider(bar, fill, scroller, min, max, step, initial, onChange
 		if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
 			dragging = true
 			scroller.ScrollingEnabled = false -- keep the page from scrolling while sliding
+			playSfx("click", 1.2, 0.8)
 			if knob then tween(knob, TI_POP, { Size = UDim2.fromOffset(22, 22) }) end
 			fromInput(input)
 			input.Changed:Connect(function()
@@ -1035,6 +1153,7 @@ local function createUI()
 
 	function UI:Notify(opts)
 		local duration = opts.Duration or 5
+		playSfx("notify")
 		local wrap = new("Frame", {
 			Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
 		}, toasts)
@@ -1084,12 +1203,31 @@ local function createUI()
 		end)
 	end
 
+	local function openRing()
+		if not holder then return end
+		local c = holder.AbsolutePosition + holder.AbsoluteSize / 2
+		local ring = new("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(c.X, c.Y),
+			Size = UDim2.fromOffset(60, 60), BackgroundTransparency = 1, ZIndex = 0,
+		}, gui)
+		circle(ring)
+		local st = outline(ring, Theme.AccentSoft, 3, 0.15)
+		local info = TweenInfo.new(0.7, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+		local big = holder.AbsoluteSize.X * 1.4
+		tween(ring, info, { Size = UDim2.fromOffset(big, big) })
+		tween(st, info, { Transparency = 1, Thickness = 1 })
+		task.delay(0.8, function() ring:Destroy() end)
+	end
+
 	function UI:SetVisibility(v)
-		UI.Visible = v and true or false
+		local want = v and true or false
+		if want ~= UI.Visible then playSfx(want and "open" or "close") end
+		UI.Visible = want
 		applySnow()
 		if not holder then return end
 		if UI.Visible then
 			holder.Visible = true
+			openRing()
 			tween(scale, TI_POP, { Scale = 1 })
 			tween(root, TI_MED, { GroupTransparency = 0 })
 			tween(glow, TweenInfo.new(0.5, Enum.EasingStyle.Quad), { GroupTransparency = 0 })
@@ -1181,6 +1319,7 @@ local function createUI()
 			sparkles[i] = { scale = sc, phase = i * 1.9 }
 		end
 		table.insert(snows, makeSnow(fx, 30, 2, 4, true))
+		local embers = makeEmbers(fx, 26)
 
 		-- title bar (drag handle)
 		local titleBar = new("Frame", {
@@ -1188,6 +1327,17 @@ local function createUI()
 			BorderSizePixel = 0,
 		}, root)
 		gradient(titleBar, Color3.fromRGB(140, 78, 250), Color3.fromRGB(70, 38, 140), 0)
+		-- light sweep crossing the title bar now and then (ZIndex 0 keeps it behind the title text)
+		local tShine = new("Frame", {
+			Size = UDim2.fromScale(1, 1), BackgroundColor3 = WHITE, BorderSizePixel = 0, ZIndex = 0,
+		}, titleBar)
+		local tShineGrad = new("UIGradient", {
+			Transparency = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.42, 1),
+				NumberSequenceKeypoint.new(0.5, 0.8), NumberSequenceKeypoint.new(0.58, 1),
+				NumberSequenceKeypoint.new(1, 1),
+			}), Rotation = 18, Offset = Vector2.new(-1.2, 0),
+		}, tShine)
 		local titleLine = new("Frame", {
 			AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 2),
 			BackgroundColor3 = WHITE, BorderSizePixel = 0,
@@ -1224,10 +1374,18 @@ local function createUI()
 		}, pill)
 		if not compact then
 			new("TextLabel", {
-				Position = UDim2.fromOffset(218, 0), Size = UDim2.new(1, -270, 1, 0), BackgroundTransparency = 1,
+				Position = UDim2.fromOffset(218, 0), Size = UDim2.new(1, -350, 1, 0), BackgroundTransparency = 1,
 				Text = opts.Subtitle or "", Font = Enum.Font.GothamMedium, TextSize = 13,
 				TextColor3 = Theme.SubText, TextXAlignment = Enum.TextXAlignment.Left,
 				TextTruncate = Enum.TextTruncate.AtEnd,
+			}, titleBar)
+		end
+		local fpsLabel
+		if not compact then
+			fpsLabel = new("TextLabel", {
+				AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -46, 0.5, 0), Size = UDim2.fromOffset(70, 18),
+				BackgroundTransparency = 1, Text = "-- FPS", Font = Enum.Font.GothamMedium, TextSize = 11,
+				TextColor3 = Theme.SubText, TextXAlignment = Enum.TextXAlignment.Right,
 			}, titleBar)
 		end
 		local close = new("TextButton", {
@@ -1347,6 +1505,20 @@ local function createUI()
 			rec.page.Position = UDim2.fromOffset(0, 14)
 			tween(rec.page, TI_MED, { Position = UDim2.fromOffset(0, 0), GroupTransparency = 0 })
 			setTabLook(rec, true, true)
+			-- rows pop in one after another
+			if rec.scroller then
+				local idx = 0
+				for _, child in ipairs(rec.scroller:GetChildren()) do
+					if child:IsA("GuiObject") then
+						idx = idx + 1
+						local sc = child:FindFirstChildOfClass("UIScale") or new("UIScale", { Scale = 1 }, child)
+						sc.Scale = 0.9
+						task.delay(math.min(idx, 14) * 0.035, function()
+							if sc.Parent then tween(sc, TI_POP, { Scale = 1 }) end
+						end)
+					end
+				end
+			end
 		end
 
 		function Window:CreateTab(name)
@@ -1408,14 +1580,22 @@ local function createUI()
 				Transparency = NumberSequence.new(0, 1),
 			}, headLine)
 
-			local rec = { button = button, bar = bar, page = page, pill = pillBg, label = label, icon = icon }
+			local rec = { button = button, bar = bar, page = page, pill = pillBg, label = label, icon = icon, scroller = scroller }
 			table.insert(tabs, rec)
-			button.Activated:Connect(function() activate(rec) end)
+			button.Activated:Connect(function()
+				if current ~= rec then playSfx("tab") end
+				activate(rec)
+			end)
 			button.MouseEnter:Connect(function()
-				if current ~= rec then tween(pillBg, TI_FAST, { BackgroundTransparency = 0.8 }) end
+				if current ~= rec then
+					playSfx("hover")
+					tween(pillBg, TI_FAST, { BackgroundTransparency = 0.8 })
+				end
+				tween(label, TI_FAST, { Position = UDim2.fromOffset(37, 0) })
 			end)
 			button.MouseLeave:Connect(function()
 				if current ~= rec then tween(pillBg, TI_FAST, { BackgroundTransparency = 1 }) end
+				tween(label, TI_FAST, { Position = UDim2.fromOffset(32, 0) })
 			end)
 			if not current then activate(rec) end
 
@@ -1435,9 +1615,18 @@ local function createUI()
 				end
 				local r = new(asButton and "TextButton" or "Frame", props, scroller)
 				corner(r, 10)
+				local pop = new("UIScale", { Scale = 1 }, r)
 				local edge = outline(r, Theme.Stroke, 1, 0.45)
 				if asButton then
+					r.InputBegan:Connect(function(input)
+						local t = input.UserInputType
+						if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+							tween(pop, TweenInfo.new(0.08), { Scale = 0.97 })
+						end
+					end)
+					r.InputEnded:Connect(function() tween(pop, TI_POP, { Scale = 1 }) end)
 					r.MouseEnter:Connect(function()
+						playSfx("hover")
 						if not ownHover then tween(r, TI_FAST, { BackgroundColor3 = Theme.ElementHi }) end
 						tween(edge, TI_FAST, { Transparency = 0.05 })
 					end)
@@ -1523,13 +1712,33 @@ local function createUI()
 				local r = addRow(40, true, true)
 				r.BackgroundColor3 = WHITE
 				new("UIGradient", { Color = ColorSequence.new(Theme.Accent, Theme.AccentDark), Rotation = 0 }, r)
-				r.MouseEnter:Connect(function() tween(r, TI_FAST, { BackgroundColor3 = Color3.fromRGB(236, 220, 255) }) end)
+				local shine = new("Frame", {
+					Size = UDim2.fromScale(1, 1), BackgroundColor3 = WHITE, BorderSizePixel = 0, ZIndex = 4,
+				}, r)
+				local shineGrad = new("UIGradient", {
+					Transparency = NumberSequence.new({
+						NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.4, 1),
+						NumberSequenceKeypoint.new(0.5, 0.55), NumberSequenceKeypoint.new(0.6, 1),
+						NumberSequenceKeypoint.new(1, 1),
+					}), Rotation = 20, Offset = Vector2.new(-1, 0),
+				}, shine)
+				local function sweep()
+					shineGrad.Offset = Vector2.new(-1, 0)
+					tween(shineGrad, TweenInfo.new(0.6, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+						{ Offset = Vector2.new(1, 0) })
+				end
+				r.MouseEnter:Connect(function()
+					tween(r, TI_FAST, { BackgroundColor3 = Color3.fromRGB(236, 220, 255) })
+					sweep()
+				end)
 				r.MouseLeave:Connect(function() tween(r, TI_FAST, { BackgroundColor3 = WHITE }) end)
 				new("TextLabel", {
 					Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = o.Name,
 					Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = WHITE, ZIndex = 6,
 				}, r)
 				r.Activated:Connect(function(input)
+					playSfx("click")
+					sweep()
 					ripple(r, input)
 					fire(o.Callback)
 				end)
@@ -1577,7 +1786,16 @@ local function createUI()
 					UI.Flags[o.Flag] = { CurrentValue = state }
 					UI.Controls[o.Flag] = obj
 				end
-				r.Activated:Connect(function() obj:Set(not state) end)
+				r.Activated:Connect(function()
+					local turningOn = not state
+					playSfx(turningOn and "on" or "off")
+					local kc = Vector2.new(
+						rail.AbsolutePosition.X - r.AbsolutePosition.X + (turningOn and rail.AbsoluteSize.X - 11 or 11),
+						rail.AbsolutePosition.Y - r.AbsolutePosition.Y + rail.AbsoluteSize.Y / 2)
+					pulseRing(r, kc, turningOn and Theme.AccentSoft or Theme.Off)
+					if turningOn then sparkBurst(r, kc, 7) end
+					obj:Set(turningOn)
+				end)
 				return obj
 			end
 
@@ -1595,6 +1813,7 @@ local function createUI()
 				circle(chip)
 				outline(chip, Theme.Stroke, 1, 0.3)
 				new("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, chip)
+				local chipScale = new("UIScale", { Scale = 1 }, chip)
 				local valueLabel = new("TextLabel", {
 					Size = UDim2.new(0, 0, 1, 0), AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1,
 					Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = Theme.AccentSoft,
@@ -1606,6 +1825,8 @@ local function createUI()
 				local setVisual = bindSlider(hit, fill, scroller, min, max, step, value, function(v)
 					value = v
 					show(v)
+					chipScale.Scale = 1.15
+					tween(chipScale, TI_FAST, { Scale = 1 })
 					if o.Flag then UI.Flags[o.Flag] = { CurrentValue = v } end
 					fire(o.Callback, v)
 				end)
@@ -1651,6 +1872,7 @@ local function createUI()
 					task.defer(function() listening = false end)
 				end
 				keyBtn.Activated:Connect(function()
+					playSfx("click")
 					if listenConn then finish(nil) return end -- tap again to cancel (touch has no keyboard)
 					listening = true
 					keyBtn.Text = "..."
@@ -1705,6 +1927,7 @@ local function createUI()
 				end
 				local open = false
 				header.Activated:Connect(function()
+					playSfx("click")
 					open = not open
 					tween(r, TI_MED, { Size = UDim2.new(1, 0, 0, open and headerH + 92 or headerH) })
 				end)
@@ -1804,6 +2027,7 @@ local function createUI()
 						b.MouseEnter:Connect(function() tween(b, TI_FAST, { BackgroundTransparency = 0.3 }) end)
 						b.MouseLeave:Connect(function() tween(b, TI_FAST, { BackgroundTransparency = 1 }) end)
 						b.Activated:Connect(function()
+							playSfx("tab")
 							choose(name)
 							open = false
 							arrow.Text = "v"
@@ -1815,6 +2039,7 @@ local function createUI()
 				end
 				rebuild()
 				header.Activated:Connect(function()
+					playSfx("click")
 					open = not open
 					arrow.Text = open and "^" or "v"
 					resize()
@@ -1844,12 +2069,22 @@ local function createUI()
 		frontSnow.group.ZIndex = 20
 		table.insert(snows, frontSnow)
 
+		local fpsAcc, fpsFrames = 0, 0
 		-- one loop drives the idle animation (border sweep, glow breathing, logo shine, sparkles) and all snow
 		track(RunService.Heartbeat:Connect(function(dt)
 			local t = os.clock()
 			for _, s in ipairs(snows) do s:Step(dt, t) end
+			embers:Step(dt, t, UI.Visible and Settings.Embers)
 			if not UI.Visible then return end
 			rimGrad.Rotation = (t * 60) % 360
+			tShineGrad.Offset = Vector2.new(((t * 0.3) % 3.2) - 1.4, 0)
+			if fpsLabel then
+				fpsAcc, fpsFrames = fpsAcc + dt, fpsFrames + 1
+				if fpsAcc >= 0.5 then
+					fpsLabel.Text = string.format("%d FPS", math.floor(fpsFrames / fpsAcc + 0.5))
+					fpsAcc, fpsFrames = 0, 0
+				end
+			end
 			glowPulse.Scale = 1 + 0.03 * math.sin(t * 1.6)
 			logoGrad.Offset = Vector2.new((t * 0.5) % 2.6 - 1.3, 0)
 			for _, sp in ipairs(sparkles) do
@@ -2018,6 +2253,7 @@ local function runIntro()
 	}, stage)
 
 	local function shockwave(diameter)
+		playSfx("open", 0.7, 1.2)
 		local wave = new("Frame", {
 			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
 			Size = UDim2.fromOffset(80, 80), BackgroundTransparency = 1,
@@ -2070,6 +2306,7 @@ local function runIntro()
 	if logoImg then tween(logoImg, TweenInfo.new(0.7), { ImageTransparency = 0 }) end
 	pause(0.45)
 	for i, l in ipairs(letters) do
+		playSfx("tab", 0.85 + i * 0.12)
 		tween(l.label, TweenInfo.new(0.35), { TextTransparency = 0 })
 		tween(l.stroke, TweenInfo.new(0.35), { Transparency = 0.05 })
 		tween(l.pop, TweenInfo.new(0.45, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 })
@@ -2108,6 +2345,7 @@ local function runIntro()
 	end
 	fill.Size = UDim2.fromScale(1, 1)
 	status.Text = "Ready  100%"
+	playSfx("success")
 	tween(coreGlow, TweenInfo.new(0.3), { GroupTransparency = 0.35 })
 	pause(0.4)
 
@@ -2144,6 +2382,7 @@ local function unloadAll()
 	if introConn then introConn:Disconnect() introConn = nil end
 	if introGui then introGui:Destroy() introGui = nil end
 	if keyGui then keyGui:Destroy() keyGui = nil end
+	if sfxFolder then sfxFolder:Destroy() sfxFolder = nil end
 	if overlay then overlay:Destroy() end
 	if linkGui then linkGui:Destroy() end
 	if OnyxUI then OnyxUI:Destroy() end
@@ -2965,8 +3204,10 @@ local function runKeyGate()
 		end
 		if isOk then
 			status.Text, status.TextColor3 = "Key is valid", okColor
+			playSfx("success")
 		else
 			status.Text, status.TextColor3 = "Invalid key. Get one from the Onyx Discord.", badColor
+			playSfx("error")
 		end
 		return isOk
 	end
@@ -3041,11 +3282,15 @@ local function runKeyGate()
 			end
 		end
 
-		enterBtn.Activated:Connect(function() task.spawn(submit) end)
+		enterBtn.Activated:Connect(function()
+			playSfx("click")
+			task.spawn(submit)
+		end)
 		input.FocusLost:Connect(function(enterPressed)
 			if enterPressed then task.spawn(submit) end
 		end)
 		copyBtn.Activated:Connect(function()
+			playSfx("click")
 			if copyText(DISCORD_INVITE) then
 				copyBtn.Text = "Copied!"
 			else
@@ -3473,6 +3718,29 @@ MiscTab:CreateToggle({
 		Settings.Snow = v
 		OnyxUI:SetSnow(v)
 	end,
+})
+
+MiscTab:CreateToggle({
+	Name = "Embers Effect",
+	CurrentValue = Settings.Embers,
+	Flag = "Embers",
+	Callback = function(v) Settings.Embers = v end,
+})
+
+MiscTab:CreateToggle({
+	Name = "UI Sounds",
+	CurrentValue = Settings.Sounds,
+	Flag = "Sounds",
+	Callback = function(v) Settings.Sounds = v end,
+})
+
+MiscTab:CreateSlider({
+	Name = "Sound Volume",
+	Range = { 0, 1 },
+	Increment = 0.05,
+	CurrentValue = Settings.SoundVolume,
+	Flag = "SoundVolume",
+	Callback = function(v) Settings.SoundVolume = v end,
 })
 
 MiscTab:CreateSection("Configuration")
